@@ -20,6 +20,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -381,35 +382,64 @@ def parse_invoice_text(full_text: str, file_name: str = "invoice.txt") -> dict[s
     }
 
 
+def _build_ofd_review_record(file_name: str, warning: str) -> dict[str, Any]:
+    stem = Path(file_name).stem[:32] or "通用报销项目"
+    return {
+        "file_name": file_name,
+        "invoice_type": "数电发票 (OFD)",
+        "invoice_code": "",
+        "invoice_no": "",
+        "date": "",
+        "buyer": "",
+        "buyer_tax_id": "",
+        "seller": "待核对销售方",
+        "seller_tax_id": "",
+        "item_name": stem,
+        "amount_ex_tax": 0.0,
+        "tax_amount": 0.0,
+        "total_amount": 0.0,
+        "category": "其他费用",
+        "confidence": "review",
+        "status": "review",
+        "warning": warning,
+    }
+
+
 def parse_ofd_file(path: Path) -> dict[str, Any]:
     """Parse a Chinese .ofd e-invoice ZIP archive."""
-    with zipfile.ZipFile(path, "r") as zf:
-        names = sorted(zf.namelist())
-        structured = [
-            n
-            for n in names
-            if re.search(r"(?:^|/)(?:original_invoice|invoice|e_invoice|einvoice|customtags?)\.xml$", n, re.IGNORECASE)
-        ]
-        for entry in structured:
-            xml_text = zf.read(entry).decode("utf-8", errors="replace")
-            parsed = parse_tax_xml(xml_text, file_name=path.name)
-            if parsed["invoice_no"] or parsed["total_amount"] > 0.0:
-                return parsed
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = sorted(zf.namelist())
+            structured = [
+                n
+                for n in names
+                if re.search(r"(?:^|/)(?:original_invoice|invoice|e_invoice|einvoice|customtags?)\.xml$", n, re.IGNORECASE)
+            ]
+            for entry in structured:
+                xml_text = zf.read(entry).decode("utf-8", errors="replace")
+                parsed = parse_tax_xml(xml_text, file_name=path.name)
+                if parsed["invoice_no"] or parsed["total_amount"] > 0.0:
+                    return parsed
 
-        page_xmls = [n for n in names if re.search(r"(?:Pages/.*Content\.xml|Content\.xml)$", n, re.IGNORECASE)]
-        fragments: list[str] = []
-        for entry in page_xmls:
-            xml_text = zf.read(entry).decode("utf-8", errors="replace")
-            for m in re.finditer(r"<(?:ofd:)?TextCode[^>]*>([\s\S]*?)</(?:ofd:)?TextCode>", xml_text, re.IGNORECASE):
-                val = m.group(1).strip()
-                if val:
-                    fragments.append(val)
+            page_xmls = [n for n in names if re.search(r"(?:Pages/.*Content\.xml|Content\.xml)$", n, re.IGNORECASE)]
+            fragments: list[str] = []
+            for entry in page_xmls:
+                xml_text = zf.read(entry).decode("utf-8", errors="replace")
+                for m in re.finditer(r"<(?:ofd:)?TextCode[^>]*>([\s\S]*?)</(?:ofd:)?TextCode>", xml_text, re.IGNORECASE):
+                    val = m.group(1).strip()
+                    if val:
+                        fragments.append(val)
 
-        extracted_text = "\n".join(fragments)
-        parsed = parse_invoice_text(extracted_text, file_name=path.name)
-        if parsed["invoice_type"] == "电子发票":
-            parsed["invoice_type"] = "数电发票 (OFD)"
-        return parsed
+            extracted_text = "\n".join(fragments)
+            parsed = parse_invoice_text(extracted_text, file_name=path.name)
+            if parsed["invoice_type"] == "电子发票":
+                parsed["invoice_type"] = "数电发票 (OFD)"
+            return parsed
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, NotImplementedError, zlib.error) as exc:
+        return _build_ofd_review_record(
+            file_name=path.name,
+            warning=f"Corrupted or unreadable OFD archive ({exc.__class__.__name__}): {exc}",
+        )
 
 
 def parse_single_file(path: Path) -> dict[str, Any]:

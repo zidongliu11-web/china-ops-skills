@@ -203,6 +203,62 @@ class TestCnEinvoiceSkill(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[1]["status"], "duplicate")
 
+    def test_corrupted_non_zip_ofd_standalone_and_batch_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corrupt_ofd = root / "03_corrupt.ofd"
+            corrupt_ofd.write_text("This is plain text, not a valid OFD ZIP archive.", encoding="utf-8")
+
+            # Standalone parse_ofd_file should return a review record with warning instead of raising
+            standalone = parse_einvoice.parse_ofd_file(corrupt_ofd)
+            self.assertEqual(standalone["file_name"], "03_corrupt.ofd")
+            self.assertEqual(standalone["confidence"], "review")
+            self.assertEqual(standalone["status"], "review")
+            self.assertEqual(standalone["total_amount"], 0.0)
+            self.assertIn("BadZipFile", standalone["warning"])
+
+            # Missing OFD file (OSError) should also return a review record cleanly
+            missing = parse_einvoice.parse_ofd_file(root / "missing.ofd")
+            self.assertEqual(missing["confidence"], "review")
+            self.assertEqual(missing["status"], "review")
+            self.assertTrue(missing["warning"])
+
+            # Batch directory scan alongside valid XML and valid OFD should not abort
+            (root / "01_valid.xml").write_text(SAMPLE_SHUDIAN_XML, encoding="utf-8")
+            valid_ofd = root / "02_valid.ofd"
+            with zipfile.ZipFile(valid_ofd, "w") as zf:
+                zf.writestr("OFD.xml", "<OFD/>")
+                zf.writestr("Doc_0/Attachs/original_invoice.xml", SAMPLE_SPECIAL_XML)
+
+            res_json = subprocess.run(
+                [sys.executable, str(EINVOICE_SCRIPT), str(root), "--format", "json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            data = json.loads(res_json.stdout)
+            self.assertEqual(data["summary"]["total_files"], 3)
+            self.assertEqual(data["summary"]["valid_count"], 2)
+            self.assertEqual(data["summary"]["review_count"], 1)
+            self.assertEqual(data["summary"]["total_amount_sum"], 1590.00)
+
+            by_name = {row["file_name"]: row for row in data["invoices"]}
+            self.assertEqual(by_name["01_valid.xml"]["status"], "valid")
+            self.assertEqual(by_name["02_valid.ofd"]["status"], "valid")
+            self.assertEqual(by_name["03_corrupt.ofd"]["status"], "review")
+            self.assertIn("BadZipFile", by_name["03_corrupt.ofd"]["warning"])
+
+            res_csv = subprocess.run(
+                [sys.executable, str(EINVOICE_SCRIPT), str(root), "--format", "csv"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rows = list(csv.DictReader(io.StringIO(res_csv.stdout)))
+            self.assertEqual(len(rows), 3)
+            csv_by_name = {row["file_name"]: row for row in rows}
+            self.assertEqual(csv_by_name["03_corrupt.ofd"]["status"], "review")
+
 
 class TestFeishuDingtalkWebhookSkill(unittest.TestCase):
     def test_feishu_hmac_signature_and_card_payload(self):
